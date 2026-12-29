@@ -840,6 +840,106 @@ class PermissionEngineFileRuleTest(IsolatedAsyncioTestCase):
         )
         self.assertEqual(decision.behavior, PermissionBehavior.ASK)
 
+    async def test_tilde_rules_match_expanded_file_paths(self) -> None:
+        """``~``-prefixed rules match expanded absolute ``file_path`` inputs
+        across Read, Write, and Edit."""
+        expanded = os.path.join(
+            os.path.expanduser("~"),
+            ".agentscope_tilde_rule_test",
+            "secret.txt",
+        )
+        for behavior in (
+            PermissionBehavior.DENY,
+            PermissionBehavior.ASK,
+            PermissionBehavior.ALLOW,
+        ):
+            mode = (
+                PermissionMode.BYPASS
+                if behavior == PermissionBehavior.DENY
+                else PermissionMode.ASK
+            )
+            engine = PermissionEngine(PermissionContext(mode=mode))
+            for tool in (Read(), Write(), Edit()):
+                engine.add_rule(
+                    PermissionRule(
+                        tool_name=tool.name,
+                        rule_content="~/.agentscope_tilde_rule_test/**",
+                        behavior=behavior,
+                        source="test",
+                    ),
+                )
+            for tool in (Read(), Write(), Edit()):
+                with self.subTest(behavior=behavior, tool=tool.name):
+                    decision = await engine.check_permission(
+                        tool,
+                        {"file_path": expanded},
+                    )
+                    expected = (
+                        PermissionBehavior.ALLOW
+                        if tool.is_read_only
+                        and behavior == PermissionBehavior.ALLOW
+                        else behavior
+                    )
+                    self.assertEqual(decision.behavior, expected)
+
+    async def test_exact_file_and_escaped_bracket_symlink_rules(self) -> None:
+        """Exact-file rules and ``suggest_file_pattern`` escaped bracket rules
+        resolve symlinks consistently with their targets."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = os.path.realpath(tmp)
+            shared_dir = os.path.join(root, "shared")
+            os.makedirs(shared_dir, exist_ok=True)
+            real_secret = os.path.join(shared_dir, "prod.cfg")
+            with open(real_secret, "w", encoding="utf-8") as handle:
+                handle.write("SECRET=1\n")
+            linked_secret = os.path.join(root, "app.cfg")
+            try:
+                os.symlink(real_secret, linked_secret)
+            except (OSError, NotImplementedError) as exc:
+                self.skipTest(f"Symlinks unavailable: {exc}")
+
+            deny_engine = PermissionEngine(
+                PermissionContext(mode=PermissionMode.ASK),
+            )
+            deny_engine.add_rule(
+                PermissionRule(
+                    tool_name="Read",
+                    rule_content=linked_secret,
+                    behavior=PermissionBehavior.DENY,
+                    source="test",
+                ),
+            )
+            for path in (linked_secret, real_secret):
+                decision = await deny_engine.check_permission(
+                    Read(),
+                    {"file_path": path},
+                )
+                self.assertEqual(decision.behavior, PermissionBehavior.DENY)
+
+            route_dir = os.path.join(root, "app", "[id]")
+            real_pages = os.path.join(root, "real_pages")
+            os.makedirs(route_dir, exist_ok=True)
+            os.makedirs(real_pages, exist_ok=True)
+            current_link = os.path.join(route_dir, "current")
+            os.symlink(real_pages, current_link, target_is_directory=True)
+
+            write_tool = Write()
+            (suggested,) = await write_tool.generate_suggestions(
+                {"file_path": os.path.join(current_link, "page.tsx")},
+            )
+            grant_engine = PermissionEngine(
+                PermissionContext(mode=PermissionMode.ASK),
+            )
+            grant_engine.add_confirmed_rules(write_tool, [suggested])
+            via_target = await grant_engine.check_permission(
+                write_tool,
+                {
+                    "file_path": os.path.join(real_pages, "page.tsx"),
+                    "content": "ok",
+                },
+            )
+            self.assertEqual(via_target.behavior, PermissionBehavior.ALLOW)
+
     async def asyncTearDown(self) -> None:
         """Clean up test fixtures."""
         self.engine = None

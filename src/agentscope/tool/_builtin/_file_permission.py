@@ -3,7 +3,6 @@
 import fnmatch
 import glob
 import ntpath
-import re
 from types import NotImplementedType
 from typing import Any
 
@@ -11,6 +10,44 @@ from ._backend import BackendBase
 from .._base import ToolBase
 from ...permission import PermissionBehavior, PermissionRule
 from ...permission._rule import _RuleResolutionError
+
+
+def _split_glob_prefix(
+    backend: BackendBase,
+    pattern: str,
+) -> tuple[str, str | None]:
+    """Split a glob into an unescaped literal path prefix and suffix."""
+    sep = "\\/" if backend.os_name == "nt" else "/"
+    chars: list[str] = []
+    last_sep_chars_len = -1
+    last_sep_pat_idx = -1
+    idx, length = 0, len(pattern)
+    while idx < length:
+        ch = pattern[idx]
+        if ch in ("*", "?"):
+            break
+        if ch == "[":
+            if (
+                idx + 2 < length
+                and pattern[idx + 2] == "]"
+                and pattern[idx + 1] != "!"
+            ):
+                chars.append(pattern[idx + 1])
+                idx += 3
+                continue
+            if "]" in pattern[idx + 1 :]:
+                break
+        if ch in sep:
+            last_sep_chars_len = len(chars)
+            last_sep_pat_idx = idx
+        chars.append(ch)
+        idx += 1
+    else:
+        return "".join(chars), None
+    if last_sep_pat_idx < 0:
+        return "", pattern
+    prefix = backend.dirname("".join(chars[: last_sep_chars_len + 1]))
+    return prefix, pattern[last_sep_pat_idx + 1 :].lstrip(sep)
 
 
 class _FileTool(ToolBase):
@@ -62,7 +99,7 @@ async def _first_file_match(
 ) -> int | None:
     """Resolve only the rules preceding the first direct match."""
     key = backend.path_key(file_path)
-    pending: list[tuple[str, str]] = []
+    pending: list[tuple[str, str, str | None]] = []
     direct = None
     for index, pattern in enumerate(patterns):
         if pattern and backend.os_name == "nt":
@@ -70,17 +107,25 @@ async def _first_file_match(
         if not pattern or fnmatch.fnmatchcase(key, pattern):
             direct = index
             break
-        literal = re.split(r"[*?\[]", pattern, maxsplit=1)[0]
-        pending.append((pattern, backend.dirname(literal)))
+        prefix, suffix = _split_glob_prefix(backend, pattern)
+        pending.append((pattern, prefix, suffix))
 
     if not pending:
         return direct
 
     # Deduplicate literal prefixes without collapsing components before
     # symlink resolution. No result is reused across permission rechecks.
-    prefixes = dict.fromkeys(prefix for _, prefix in pending if prefix)
-    paths = [file_path, backend.dirname(file_path), *prefixes]
+    prefixes = dict.fromkeys(prefix for _, prefix, _ in pending if prefix)
     try:
+        expanded_file = await backend.expanduser(file_path)
+        expanded_prefixes = [
+            await backend.expanduser(prefix) for prefix in prefixes
+        ]
+        paths = [
+            expanded_file,
+            backend.dirname(expanded_file),
+            *expanded_prefixes,
+        ]
         if any(not backend.isabs(path) for path in paths):
             cwd = await backend.getcwd()
             if not backend.isabs(cwd):
@@ -95,17 +140,15 @@ async def _first_file_match(
         raise _RuleResolutionError from exc
 
     # A link at the leaf also has an entry in its resolved parent.
-    entry = backend.join_path(parent, backend.basename(file_path))
+    entry = backend.join_path(parent, backend.basename(expanded_file))
     candidates = (backend.path_key(target), backend.path_key(entry))
     resolved = dict(zip(prefixes, roots, strict=True))
-    separator = "\\" if backend.os_name == "nt" else "/"
-    for index, (pattern, prefix) in enumerate(pending):
+    for index, (pattern, prefix, suffix) in enumerate(pending):
         if any(fnmatch.fnmatchcase(path, pattern) for path in candidates):
             return index
         if prefix:
-            suffix = pattern[len(prefix) :].lstrip(separator)
             root = glob.escape(backend.path_key(resolved[prefix]))
-            rule = backend.join_path(root, suffix)
+            rule = root if suffix is None else backend.join_path(root, suffix)
             if any(fnmatch.fnmatchcase(path, rule) for path in candidates):
                 return index
     return direct
