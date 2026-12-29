@@ -631,3 +631,55 @@ class InterleavedTextTest(_RendererTestCase):
             ],
         )
         self.assertEqual(self.output(), "hello\n")
+
+    def test_overlapping_thinking_and_text_preserve_separator(self) -> None:
+        """Overlapping thinking and text events (as emitted by non-streaming
+        reasoning replies and multi-block streaming chunks) keep the blank
+        line between thinking and the assistant's reply text."""
+        events = [
+            ThinkingBlockStartEvent(reply_id=REPLY_ID, block_id="th1"),
+            ThinkingBlockDeltaEvent(
+                reply_id=REPLY_ID,
+                block_id="th1",
+                delta="Let me calculate 2+2.",
+            ),
+            TextBlockStartEvent(reply_id=REPLY_ID, block_id="t1"),
+            TextBlockDeltaEvent(
+                reply_id=REPLY_ID,
+                block_id="t1",
+                delta="The answer ",
+            ),
+            ThinkingBlockDeltaEvent(
+                reply_id=REPLY_ID,
+                block_id="th1",
+                delta=" Almost there.",
+            ),
+            TextBlockDeltaEvent(
+                reply_id=REPLY_ID,
+                block_id="t1",
+                delta="is 4.",
+            ),
+            TextBlockEndEvent(reply_id=REPLY_ID, block_id="t1"),
+            ThinkingBlockEndEvent(reply_id=REPLY_ID, block_id="th1"),
+        ]
+        self.render_all(events)
+        self.assertEqual(
+            self.output(),
+            "✻ Thinking…\n"
+            "Let me calculate 2+2. Almost there.\n\n"
+            "The answer is 4.\n",
+        )
+        assert self.renderer.last_msg is not None
+        self.assertEqual(
+            self.renderer.last_msg.get_text_content(),
+            "The answer is 4.",
+        )
+
+        quiet_buf = StringIO()
+        quiet_renderer = ConsoleRenderer(
+            verbosity="quiet",
+            console=Console(file=quiet_buf, width=100, highlight=False),
+        )
+        for event in events:
+            quiet_renderer.render(event)
+        self.assertEqual(quiet_buf.getvalue(), "The answer is 4.\n")

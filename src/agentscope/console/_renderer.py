@@ -134,6 +134,8 @@ class ConsoleRenderer:
         self._active_msgs: dict[str, Msg] = {}
         self._line_reply_id: str | None = None
         self._open_text_blocks: dict[str, deque[TextBlock]] = {}
+        self._open_thinking_blocks: dict[str, set[str]] = {}
+        self._streamed_text: dict[tuple[str, str], int] = {}
 
     @property
     def last_msg(self) -> Msg | None:
@@ -158,6 +160,8 @@ class ConsoleRenderer:
         finally:
             self._active_msgs.clear()
             self._open_text_blocks.clear()
+            self._open_thinking_blocks.clear()
+            self._streamed_text.clear()
             self._msg = None
             self._break_line(quiet_ok=True)
 
@@ -177,19 +181,37 @@ class ConsoleRenderer:
         if isinstance(event, ReplyStartEvent):
             self._render_reply_start(event)
         elif isinstance(event, ThinkingBlockStartEvent):
+            self._open_thinking_blocks.setdefault(
+                event.reply_id,
+                set(),
+            ).add(event.block_id)
             self._render_thinking_start()
         elif isinstance(event, ThinkingBlockDeltaEvent):
             self._stream(event.reply_id, event.delta, style="dim")
         elif isinstance(event, ThinkingBlockEndEvent):
-            if self._show(1):
-                self._break_line()
-                self.console.print()
+            open_ids = self._open_thinking_blocks.get(event.reply_id)
+            if open_ids is not None:
+                open_ids.discard(event.block_id)
+                if not open_ids:
+                    self._open_thinking_blocks.pop(event.reply_id, None)
+            if not self._open_thinking_blocks.get(event.reply_id):
+                if self._show(1):
+                    self._break_line()
+                    self.console.print()
+                if event.reply_id in self._open_text_blocks:
+                    self._flush_text(event.reply_id)
         elif isinstance(event, TextBlockStartEvent):
             self._render_text_start(event)
         elif isinstance(event, TextBlockDeltaEvent):
+            if self._show(1) and self._open_thinking_blocks.get(
+                event.reply_id,
+            ):
+                return
             pending = self._open_text_blocks.get(event.reply_id)
-            if not pending or pending[0].id == event.block_id:
+            if not pending:
                 self._stream(event.reply_id, event.delta, quiet_ok=True)
+            elif pending[0].id == event.block_id:
+                self._release_head_text(event.reply_id)
         elif isinstance(event, TextBlockEndEvent):
             self._flush_text(event.reply_id)
         elif isinstance(event, ToolCallEndEvent):
@@ -288,21 +310,46 @@ class ConsoleRenderer:
         self._open_text_blocks.setdefault(event.reply_id, deque()).append(
             block,
         )
+        self._streamed_text[(event.reply_id, block.id)] = 0
+
+    def _release_head_text(self, reply_id: str) -> None:
+        """Stream any unprinted suffix of the active head text block."""
+        pending = self._open_text_blocks.get(reply_id)
+        if not pending:
+            return
+        block = pending[0]
+        key = (reply_id, block.id)
+        streamed = self._streamed_text.get(key, 0)
+        if len(block.text) > streamed:
+            self._stream(reply_id, block.text[streamed:], quiet_ok=True)
+            self._streamed_text[key] = len(block.text)
 
     def _flush_text(self, reply_id: str, *, final: bool = False) -> None:
         """Advance past finished blocks, or drain a reply on reply end."""
+        if final:
+            if self._open_thinking_blocks.pop(
+                reply_id,
+                None,
+            ) and self._show(1):
+                if self._line_reply_id == reply_id:
+                    self._break_line()
+                self.console.print()
+        elif self._show(1) and self._open_thinking_blocks.get(reply_id):
+            return
         pending = self._open_text_blocks.get(reply_id)
         while pending:
+            self._release_head_text(reply_id)
             if not final and pending[0].finished_at is None:
                 return
-            pending.popleft()
+            finished = pending.popleft()
+            self._streamed_text.pop((reply_id, finished.id), None)
             if pending:
                 # Only the head has streamed. Release the next block's
                 # accumulated prefix once, then stream its future deltas.
                 block = pending[0]
                 if not block.continues_text:
                     self._break_line(quiet_ok=True)
-                self._stream(reply_id, block.text, quiet_ok=True)
+                self._release_head_text(reply_id)
 
         self._open_text_blocks.pop(reply_id, None)
         if self._line_reply_id == reply_id:
